@@ -7,6 +7,21 @@ import 'package:flutter/widgets.dart';
 import '../l10n/error_codes.dart';
 import '../l10n/l10n.dart';
 import 'api_client.dart';
+import 'widgets/branded_snack_bar.dart';
+
+/// Runs [action] and shows a failure as an error snackbar ([friendlyError]),
+/// for user actions that must never fail silently (accept, cancel, drop-off,
+/// end route …).
+Future<void> runShowingErrors(
+    BuildContext context, Future<void> Function() action) async {
+  try {
+    await action();
+  } catch (e) {
+    if (context.mounted) {
+      BrandedSnack.showError(context, friendlyError(context, e));
+    }
+  }
+}
 
 /// Maps any thrown error into a localized, user-facing string. The goal is
 /// that no `Exception: 401` or `SocketException: ...` ever reaches the user

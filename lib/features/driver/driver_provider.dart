@@ -38,7 +38,6 @@ class DriverProvider extends ChangeNotifier {
   RouteResult? activeRoute;
   List<RideRequest> requests = [];
   bool isLoading = false;
-  String? error;
   // Live corridor counters, updated by the `corridor_stats` WS event after
   // every backend corridor run (route set, movement re-run, passenger-appear
   // trigger). totalNotified is server-cumulative for the current route, so
@@ -385,7 +384,6 @@ class DriverProvider extends ChangeNotifier {
     bool preferAI = false,
   }) async {
     isLoading = true;
-    error = null;
     notifyListeners();
     // Custom trace around the heaviest matching call the client can observe:
     // the backend runs the full corridor match inside POST /driver/route.
@@ -423,20 +421,45 @@ class DriverProvider extends ChangeNotifier {
         _backgroundLocationFailed.add(null);
       }
       await loadRequests();
-    } catch (e) {
-      // Missing driver declaration / car details: the screen walks the
-      // driver through it and retries (driver_setup.dart). Anything else
-      // (outside the service area, routing failed, offline) the screen shows
-      // through friendlyError; it used to be stored here and never shown.
-      error = e.toString();
-      rethrow;
     } finally {
+      // Errors propagate. Missing driver declaration / car details: the screen
+      // walks the driver through it and retries (driver_setup.dart). Anything
+      // else (outside the service area, routing failed, offline) the screen
+      // shows through friendlyError.
       try {
         await trace.stop();
       } catch (_) {}
       isLoading = false;
       notifyListeners();
     }
+  }
+
+  /// After an app restart the route can still be live on the server while
+  /// this provider has forgotten it: the driver then saw "Share your route?"
+  /// and dropped out of location updates. Reads it back (GET
+  /// /v1/driver/route) and restores the route, the destination, the location
+  /// service, the requests and the current accepted passenger. Does nothing
+  /// when a route is already shown or the server has none. Failures are only
+  /// logged: the home screen works without it.
+  Future<void> restoreActiveRoute() async {
+    if (activeRoute != null) return;
+    final ActiveRoute? live;
+    try {
+      live = await _repo.getMyRoute();
+    } catch (e) {
+      debugPrint('restoreActiveRoute: $e');
+      return;
+    }
+    if (live == null || activeRoute != null || _disposed) return;
+    activeRoute = live.route;
+    destinationPos = LatLng(live.destLat, live.destLng);
+    notifyListeners();
+    if (!await LocationService.start() && !_disposed) {
+      _backgroundLocationFailed.add(null);
+    }
+    await loadRequests();
+    _promoteAcceptedFromRequests();
+    notifyListeners();
   }
 
   Future<void> loadRequests() async {
@@ -446,7 +469,9 @@ class DriverProvider extends ChangeNotifier {
     } catch (_) {}
   }
 
-  Future<bool> respondToRequest(String requestId,
+  /// Throws on failure (request no longer pending, ride full, offline …);
+  /// the caller shows it with friendlyError.
+  Future<void> respondToRequest(String requestId,
       {required bool accepted}) async {
     // Tactile cue fires at function entry so user feels feedback the
     // instant they tap Accept/Decline — before the network round-trip.
@@ -460,29 +485,28 @@ class DriverProvider extends ChangeNotifier {
         requestId: requestId,
         status: accepted ? 'accepted' : 'declined',
       );
-      if (accepted) {
-        // Seat is actually reserved backend-side on this accept.
-        Analytics.logEvent('seat_claimed', {'role': 'driver'});
-        final info = passengerInfo[requestId];
-        acceptedRequestId = requestId;
-        acceptedPassengerName = info?.name;
-        acceptedPassengerAvgRating = info?.avgRating;
-        acceptedPassengerRatingCount = info?.ratingCount;
-        final loc = passengerLocations[requestId];
-        if (loc != null) {
-          _maybeRefreshPickupRoute(requestId, LatLng(loc.lat, loc.lng));
-        }
-      } else {
-        passengerInfo.remove(requestId);
-        passengerLocations.remove(requestId);
-      }
-      await loadRequests();
-      return true;
-    } catch (e) {
-      error = e.toString();
-      notifyListeners();
-      return false;
+    } catch (_) {
+      // The card may be stale (the passenger cancelled meanwhile): refresh it.
+      unawaited(loadRequests());
+      rethrow;
     }
+    if (accepted) {
+      // Seat is actually reserved backend-side on this accept.
+      Analytics.logEvent('seat_claimed', {'role': 'driver'});
+      final info = passengerInfo[requestId];
+      acceptedRequestId = requestId;
+      acceptedPassengerName = info?.name;
+      acceptedPassengerAvgRating = info?.avgRating;
+      acceptedPassengerRatingCount = info?.ratingCount;
+      final loc = passengerLocations[requestId];
+      if (loc != null) {
+        _maybeRefreshPickupRoute(requestId, LatLng(loc.lat, loc.lng));
+      }
+    } else {
+      passengerInfo.remove(requestId);
+      passengerLocations.remove(requestId);
+    }
+    await loadRequests();
   }
 
   void clearUnread() {
@@ -519,32 +543,30 @@ class DriverProvider extends ChangeNotifier {
     await loadRequests();
   }
 
+  /// Throws on failure; the caller shows it with friendlyError.
   Future<void> cancelRide(String requestId) async {
     Haptics.tap();
     try {
       await _repo.cancelRide(requestId);
-      acceptedRequestId = null;
-      acceptedPassengerName = null;
-      acceptedPassengerAvgRating = null;
-      acceptedPassengerRatingCount = null;
-      passengerInfo.remove(requestId);
-      passengerLocations.remove(requestId);
-      _clearPickupRoute();
-      await loadRequests();
-    } catch (e) {
-      error = e.toString();
-      notifyListeners();
+    } catch (_) {
+      unawaited(loadRequests());
+      rethrow;
     }
+    acceptedRequestId = null;
+    acceptedPassengerName = null;
+    acceptedPassengerAvgRating = null;
+    acceptedPassengerRatingCount = null;
+    passengerInfo.remove(requestId);
+    passengerLocations.remove(requestId);
+    _clearPickupRoute();
+    await loadRequests();
   }
 
+  /// Ends the driving day. Throws on failure (the route stays as it is); the
+  /// caller shows it with friendlyError.
   Future<void> completeRide(double distanceKm) async {
-    try {
-      await _repo.updateStatus('done', distanceKm: distanceKm);
-      _localCleanupOnDone();
-    } catch (e) {
-      error = e.toString();
-      notifyListeners();
-    }
+    await _repo.updateStatus('done', distanceKm: distanceKm);
+    _localCleanupOnDone();
   }
 
   void _localCleanupOnDone() {
@@ -577,62 +599,62 @@ class DriverProvider extends ChangeNotifier {
     passengerInfo.remove(requestId);
     passengerLocations.remove(requestId);
     _resetCheckIn(requestId);
-    if (acceptedRequestId == requestId) {
-      // Promote whoever's left to the singleton "current accepted" slot so
-      // the SnackBar/_lastNotifiedRequestId logic in driver_home_screen
-      // keeps working without a deeper refactor.
-      final next = requests
-          .where((r) => r.status == 'accepted' || r.status == 'in_progress')
-          .toList();
-      if (next.isEmpty) {
-        acceptedRequestId = null;
-        acceptedPassengerName = null;
-        acceptedPassengerAvgRating = null;
-        acceptedPassengerRatingCount = null;
-        _clearPickupRoute();
-      } else {
-        final r = next.last;
-        acceptedRequestId = r.id;
-        acceptedPassengerName = r.passengerName;
-        acceptedPassengerAvgRating = r.passengerAvgRating;
-        acceptedPassengerRatingCount = r.passengerRatingCount;
-      }
-    }
+    if (acceptedRequestId == requestId) _promoteAcceptedFromRequests();
     notifyListeners();
   }
 
-  Future<bool> confirmPickup(String requestId, String code) async {
-    try {
-      await _repo.confirmPickup(requestId: requestId, code: code);
-      // Optimistically flip local state; the WS confirm event will land too.
-      requests = [
-        for (final r in requests)
-          r.id == requestId ? r.copyWith(status: 'in_progress') : r,
-      ];
-      notifyListeners();
-      Haptics.confirm();
-      return true;
-    } catch (e) {
-      error = e.toString();
-      notifyListeners();
-      Haptics.reject();
-      return false;
+  /// Fills the singleton "current accepted" slot from [requests] (the last
+  /// accepted / in-progress one), or clears it, so the SnackBar /
+  /// _lastNotifiedRequestId logic in driver_home_screen keeps working without
+  /// a deeper refactor. Used when a ride ends and after restoring a route.
+  void _promoteAcceptedFromRequests() {
+    final next = requests
+        .where((r) => r.status == 'accepted' || r.status == 'in_progress')
+        .toList();
+    if (next.isEmpty) {
+      acceptedRequestId = null;
+      acceptedPassengerName = null;
+      acceptedPassengerAvgRating = null;
+      acceptedPassengerRatingCount = null;
+      _clearPickupRoute();
+    } else {
+      final r = next.last;
+      acceptedRequestId = r.id;
+      acceptedPassengerName = r.passengerName;
+      acceptedPassengerAvgRating = r.passengerAvgRating;
+      acceptedPassengerRatingCount = r.passengerRatingCount;
     }
   }
 
-  Future<bool> dropoff(String requestId, {double distanceKm = 0}) async {
+  /// Throws on failure (wrong code, locked …); the caller shows it.
+  Future<void> confirmPickup(String requestId, String code) async {
+    try {
+      await _repo.confirmPickup(requestId: requestId, code: code);
+    } catch (_) {
+      Haptics.reject();
+      rethrow;
+    }
+    // Optimistically flip local state; the WS confirm event will land too.
+    requests = [
+      for (final r in requests)
+        r.id == requestId ? r.copyWith(status: 'in_progress') : r,
+    ];
+    notifyListeners();
+    Haptics.confirm();
+  }
+
+  /// Throws on failure (not picked up yet, ride no longer active …); the
+  /// caller shows it with friendlyError.
+  Future<void> dropoff(String requestId, {double distanceKm = 0}) async {
     try {
       await _repo.dropoff(requestId: requestId, distanceKm: distanceKm);
-      // The ride_done WS event will arrive and trigger _surgicalRemoveRide
-      // and the rating sheet — no local optimistic patch needed here.
-      Haptics.confirm();
-      return true;
-    } catch (e) {
-      error = e.toString();
-      notifyListeners();
+    } catch (_) {
       Haptics.reject();
-      return false;
+      rethrow;
     }
+    // The ride_done WS event will arrive and trigger _surgicalRemoveRide
+    // and the rating sheet — no local optimistic patch needed here.
+    Haptics.confirm();
   }
 
   void _clearPickupRoute() {
@@ -641,31 +663,34 @@ class DriverProvider extends ChangeNotifier {
     _lastPickupComputeTime = DateTime.fromMillisecondsSinceEpoch(0);
   }
 
+  /// Ends the route on the server, then locally. Throws on failure (the
+  /// route stays shown); the caller shows it with friendlyError.
   Future<void> deleteRoute() async {
-    try {
-      await _repo.deleteRoute();
-      // No active route → nothing to stay visible for.
-      await LocationService.stop();
-      activeRoute = null;
-      requests = [];
-      acceptedRequestId = null;
-      acceptedPassengerName = null;
-      acceptedPassengerAvgRating = null;
-      acceptedPassengerRatingCount = null;
-      passengerInfo.clear();
-      passengerLocations.clear();
-      destinationPos = null;
-      _clearPickupRoute();
-      unreadMessages = 0;
-      totalNotified = 0;
-      candidatesFound = 0;
-      activePendingCount = 0;
-      error = null;
-      notifyListeners();
-    } catch (e) {
-      error = e.toString();
-      notifyListeners();
-    }
+    await _repo.deleteRoute();
+    await clearLocalRoute();
+  }
+
+  /// The local half of [deleteRoute]: forgets the route and stops the
+  /// location service. On its own for the role switch, where the server
+  /// (`/auth/switch-role`) removes the route anyway.
+  Future<void> clearLocalRoute() async {
+    // No active route → nothing to stay visible for.
+    await LocationService.stop();
+    activeRoute = null;
+    requests = [];
+    acceptedRequestId = null;
+    acceptedPassengerName = null;
+    acceptedPassengerAvgRating = null;
+    acceptedPassengerRatingCount = null;
+    passengerInfo.clear();
+    passengerLocations.clear();
+    destinationPos = null;
+    _clearPickupRoute();
+    unreadMessages = 0;
+    totalNotified = 0;
+    candidatesFound = 0;
+    activePendingCount = 0;
+    notifyListeners();
   }
 
   Future<void> updateLocation(double lat, double lng) async {
@@ -706,11 +731,6 @@ class DriverProvider extends ChangeNotifier {
         notifyListeners();
       }
     }
-  }
-
-  void clearError() {
-    error = null;
-    notifyListeners();
   }
 
   /// Stops listening to the shared WebSocket without closing it. See
