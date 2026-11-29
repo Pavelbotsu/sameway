@@ -145,6 +145,34 @@ class RouteResult {
       : routeWkt = j['route_wkt'] as String,
         distanceKm = (j['distance_km'] as num).toDouble(),
         notifiedCount = (j['notified_count'] as num).toInt();
+
+  /// A route read back with GET /v1/driver/route. The notified count isn't
+  /// stored server-side; the next `corridor_stats` WS event fills it in.
+  RouteResult.restored({required this.routeWkt, required this.distanceKm})
+      : notifiedCount = 0;
+}
+
+/// The driver's live route as the server has it (GET /v1/driver/route).
+class ActiveRoute {
+  final RouteResult route;
+  final double destLat;
+  final double destLng;
+  final double corridorKm;
+  final int seats;
+  final int seatsTaken;
+  final String status;
+
+  ActiveRoute.fromJson(Map<String, dynamic> j)
+      : route = RouteResult.restored(
+          routeWkt: j['route_wkt'] as String,
+          distanceKm: (j['distance_km'] as num).toDouble(),
+        ),
+        destLat = (j['destination_lat'] as num).toDouble(),
+        destLng = (j['destination_lng'] as num).toDouble(),
+        corridorKm = (j['corridor_km'] as num).toDouble(),
+        seats = (j['seats'] as num).toInt(),
+        seatsTaken = (j['seats_taken'] as num).toInt(),
+        status = j['status'] as String;
 }
 
 class PickupRoute {
@@ -200,6 +228,16 @@ class DriverRepository {
       auth: true,
     );
     return RouteResult.fromJson(data);
+  }
+
+  /// The live route the server still has for this driver, or null. Used after
+  /// an app restart, when the route is live but the app has forgotten it.
+  Future<ActiveRoute?> getMyRoute() async {
+    final data = await _api.get('/v1/driver/route', auth: true);
+    final route = (data as Map<String, dynamic>)['route'];
+    return route == null
+        ? null
+        : ActiveRoute.fromJson(route as Map<String, dynamic>);
   }
 
   Future<void> updateLocation(double lat, double lng) async {

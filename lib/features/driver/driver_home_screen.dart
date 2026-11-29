@@ -174,7 +174,10 @@ class _DriverHomeScreenState extends State<DriverHomeScreen> {
       if (!widget.isGuest) {
         final token = await TokenStorage().getToken();
         if (token != null && mounted) {
-          context.read<DriverProvider>().connectWS(token);
+          final driver = context.read<DriverProvider>();
+          driver.connectWS(token);
+          // After an app restart the route may still be live on the server.
+          unawaited(driver.restoreActiveRoute());
         }
       }
       if (mounted) {
@@ -925,7 +928,8 @@ class _DriverHomeScreenState extends State<DriverHomeScreen> {
                 onSetRoute: () => _showSetRouteSheet(),
                 onPlanTrip: _showPlanTripSheet,
                 onFindTrips: _showFindTripsSheet,
-                onDeleteRoute: () => driver.deleteRoute(),
+                onDeleteRoute: () =>
+                    runShowingErrors(context, driver.deleteRoute),
                 onRefresh: () {
                   Haptics.light();
                   return driver.loadRequests();

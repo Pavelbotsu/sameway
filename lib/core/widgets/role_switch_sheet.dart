@@ -113,7 +113,13 @@ class _RoleSwitchSheetState extends State<RoleSwitchSheet> {
       // The backend already deleted the corresponding active_* row in
       // SwitchRole, so this is a UI-only clean.
       if (widget.currentRole == 'driver') {
-        await driver?.deleteRoute();
+        try {
+          await driver?.deleteRoute();
+        } catch (_) {
+          // Not a reason to block the switch: /auth/switch-role removes the
+          // route on the server anyway. Just forget it locally.
+          await driver?.clearLocalRoute();
+        }
       } else {
         await passenger?.goOffline();
       }

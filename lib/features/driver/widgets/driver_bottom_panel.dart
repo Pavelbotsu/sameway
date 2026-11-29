@@ -382,8 +382,9 @@ class _ActivePanel extends StatelessWidget {
                 ],
               ),
             );
-            if (proceed != true) return;
-            await driver.completeRide(driver.activeRoute?.distanceKm ?? 0);
+            if (proceed != true || !context.mounted) return;
+            await runShowingErrors(context,
+                () => driver.completeRide(driver.activeRoute?.distanceKm ?? 0));
           },
         ),
         const SizedBox(height: 16),
@@ -392,17 +393,18 @@ class _ActivePanel extends StatelessWidget {
             requests: driver.requests,
             acceptedRequestId: driver.acceptedRequestId,
             myPos: myPos,
-            onCancelRide: (id) =>
-                context.read<DriverProvider>().cancelRide(id),
+            onCancelRide: (id) => runShowingErrors(
+                context, () => context.read<DriverProvider>().cancelRide(id)),
             onCompleteRide: (id, passengerId) async {
               // Per-passenger drop-off. Backend emits ride_done over WS, which
               // surgically removes just this ride from local state and sets
               // pendingRatingRequestId so the home screen's _ratingListener
               // opens RatingSheet. Other passengers (in_progress) on this
               // driver remain untouched.
-              await context
-                  .read<DriverProvider>()
-                  .dropoff(id, distanceKm: driver.activeRoute?.distanceKm ?? 0);
+              await runShowingErrors(
+                  context,
+                  () => context.read<DriverProvider>().dropoff(id,
+                      distanceKm: driver.activeRoute?.distanceKm ?? 0));
             },
           )
         else
@@ -582,9 +584,11 @@ class _RequestsList extends StatelessWidget {
                   ? () => onCompleteRide(r.id, r.passengerID)
                   : null,
               onRespond: r.status == 'pending'
-                  ? (accepted) => context
-                      .read<DriverProvider>()
-                      .respondToRequest(r.id, accepted: accepted)
+                  ? (accepted) => runShowingErrors(
+                      context,
+                      () => context
+                          .read<DriverProvider>()
+                          .respondToRequest(r.id, accepted: accepted))
                   : null,
             )),
       ],
